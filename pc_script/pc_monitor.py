@@ -166,7 +166,7 @@ APP_UPDATE_VERSION = ""
 
 # TODO: THE USER MUST CHANGE THIS TO THEIR REAL REPO (E.g., "SanX18/BindDeck")
 GITHUB_REPO = "SanX18/BindDeck"
-CURRENT_VERSION = "V1.0.0.9"
+CURRENT_VERSION = "V1.0.0.10"
 log.info("Version %s, log dir: %s", CURRENT_VERSION, LOG_DIR)
 
 # Name of the app executable asset expected on each GitHub Release, alongside firmware.bin
