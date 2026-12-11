@@ -1,0 +1,80 @@
+name: Build and release BindDeck app
+
+# Builds BindDeck.exe on Windows and publishes it on a GitHub Release so the
+# in-app updater picks it up. Push a tag like "BindDeck_V1.0.0.9" to run it.
+# Only BindDeck.exe is attached: firmware.bin is deliberately NOT included,
+# so existing devices are not offered a firmware update by an app-only fix.
+
+on:
+  push:
+    tags:
+      - 'BindDeck_V*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. BindDeck_V1.0.0.9)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller flask pywebview pyserial psutil requests GPUtil keyboard pywin32 pycaw comtypes pystray pillow esptool
+
+      - name: Check tag matches CURRENT_VERSION
+        working-directory: pc_script
+        run: |
+          $line = Select-String -Path pc_monitor.py -Pattern '^CURRENT_VERSION = "(V[\d.]+)"'
+          $ver = $line.Matches[0].Groups[1].Value
+          if ("BindDeck_$ver" -ne $env:TAG) { throw "Tag $env:TAG does not match CURRENT_VERSION $ver" }
+          Write-Host "Version $ver"
+
+      - name: Build BindDeck.exe
+        working-directory: pc_script
+        run: python -m PyInstaller --noconfirm BindDeck.spec
+
+      - name: Smoke test (start the exe and check it stays up)
+        working-directory: pc_script/dist
+        run: |
+          $p = Start-Process -FilePath .\BindDeck.exe -PassThru
+          Start-Sleep -Seconds 40
+          $alive = -not $p.HasExited
+          if (Test-Path .\BindDeck.log) { Get-Content .\BindDeck.log } else { Write-Host "No BindDeck.log found" }
+          if (Test-Path .\BindDeck_crash.log) { Get-Content .\BindDeck_crash.log }
+          Get-Process BindDeck -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process LibreHardwareMonitor -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $alive) { throw "BindDeck.exe exited during the smoke test (exit code $($p.ExitCode))" }
+          if (-not (Test-Path .\BindDeck.log)) { throw "BindDeck.exe did not write its log" }
+          $log = Get-Content .\BindDeck.log -Raw
+          if ($log -notmatch 'Starting UI') { throw "UI never started" }
+          if ($log -match '\[CRITICAL\]') { throw "Uncaught exception during startup" }
+          Write-Host "Smoke test passed"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BindDeck-exe
+          path: pc_script/dist/BindDeck.exe
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create $env:TAG pc_script/dist/BindDeck.exe --draft --title "BindDeck $($env:TAG -replace 'BindDeck_','')" --notes-file .github/release_notes_app.md

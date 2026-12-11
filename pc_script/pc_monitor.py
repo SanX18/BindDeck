@@ -1,7 +1,91 @@
+# --- LOGGING (must run before anything else) ---
+# The .exe is built with console=False, so sys.stdout/sys.stderr are None and
+# every print() and every traceback was silently lost. This sends all of it to
+# BindDeck.log, logs uncaught exceptions from any thread, and uses faulthandler
+# to record native crashes (access violations in DLLs) in BindDeck_crash.log.
+import os
+import sys
+import logging
+import logging.handlers
+import threading
+import faulthandler
+import traceback
+
+def _get_log_dir():
+    if getattr(sys, 'frozen', False):
+        candidates = [os.path.dirname(sys.executable)]
+    else:
+        candidates = [os.path.dirname(os.path.abspath(__file__))]
+    candidates.append(os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "BindDeck"))
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            test_path = os.path.join(d, ".binddeck_write_test")
+            with open(test_path, "w") as f:
+                f.write("ok")
+            os.remove(test_path)
+            return d
+        except Exception:
+            continue
+    return candidates[-1]
+
+LOG_DIR = _get_log_dir()
+LOG_FILE = os.path.join(LOG_DIR, "BindDeck.log")
+CRASH_LOG_FILE = os.path.join(LOG_DIR, "BindDeck_crash.log")
+
+log = logging.getLogger("BindDeck")
+log.setLevel(logging.INFO)
+try:
+    _handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s"))
+    log.addHandler(_handler)
+except Exception:
+    pass
+
+class _LogWriter:
+    """Stand-in for sys.stdout/sys.stderr so existing print() calls end up in the log."""
+    def __init__(self, level):
+        self.level = level
+        self._buf = ""
+    def write(self, msg):
+        self._buf += msg
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                log.log(self.level, line.rstrip())
+    def flush(self):
+        if self._buf.strip():
+            log.log(self.level, self._buf.rstrip())
+        self._buf = ""
+    def isatty(self):
+        return False
+
+if sys.stdout is None or getattr(sys, 'frozen', False):
+    sys.stdout = _LogWriter(logging.INFO)
+if sys.stderr is None or getattr(sys, 'frozen', False):
+    sys.stderr = _LogWriter(logging.ERROR)
+
+def _log_uncaught(exc_type, exc_value, exc_tb):
+    log.critical("Uncaught exception (main thread):\n%s", "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+sys.excepthook = _log_uncaught
+
+def _log_thread_exception(args):
+    log.critical("Uncaught exception in thread %s:\n%s",
+                 args.thread.name if args.thread else "?",
+                 "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+threading.excepthook = _log_thread_exception
+
+try:
+    _crash_file = open(CRASH_LOG_FILE, "a", encoding="utf-8")
+    faulthandler.enable(file=_crash_file, all_threads=True)
+except Exception:
+    pass
+
+log.info("==== BindDeck starting (pid %s) ====", os.getpid())
+
 import esptool
 
 import subprocess
-import sys
 _old_popen = subprocess.Popen
 def _new_popen(*args, **kwargs):
     if sys.platform == 'win32':
@@ -82,7 +166,8 @@ APP_UPDATE_VERSION = ""
 
 # TODO: THE USER MUST CHANGE THIS TO THEIR REAL REPO (E.g., "SanX18/BindDeck")
 GITHUB_REPO = "SanX18/BindDeck"
-CURRENT_VERSION = "V1.0.0.8"
+CURRENT_VERSION = "V1.0.0.9"
+log.info("Version %s, log dir: %s", CURRENT_VERSION, LOG_DIR)
 
 # Name of the app executable asset expected on each GitHub Release, alongside firmware.bin
 APP_ASSET_NAME = "BindDeck.exe"
@@ -286,7 +371,8 @@ def toggle_audio():
         print("Error toggling audio:", e)
 
 def on_key_event(e):
-    if e.event_type == keyboard.KEY_DOWN:
+    # Some keys (media keys, unknown scan codes) arrive with e.name == None.
+    if e.event_type == keyboard.KEY_DOWN and e.name:
         if e.name.startswith('f') and e.name[1:].isdigit():
             key_num = int(e.name[1:])
             if key_num == 23 or key_num == 24:
@@ -501,45 +587,96 @@ def api_simulate_temp():
     return jsonify({"status": "ok", "simulate": SIMULATE_TEMP})
 
 
+_icon_cache = {}
+_icon_lock = threading.Lock()
+
 def get_icon_base64(path):
+    """Extracts an .exe's icon as a base64 PNG.
+
+    The old version leaked GDI handles on every icon (the screen DC from
+    GetDC(0) was never released, and the memory DC, bitmap, brush and small
+    icon were never deleted). Opening the app list ~10 times with a few hundred
+    apps reached Windows' 10,000-GDI-objects-per-process limit, after which
+    the window can no longer draw and the app errors out and closes.
+    Now everything is freed in `finally`, and results are cached per path."""
+    with _icon_lock:
+        if path in _icon_cache:
+            return _icon_cache[path]
+
+    result = ""
+    large, small = [], []
+    screen_dc = None
+    mdc = None
+    hbmp = None
+    old_obj = None
     try:
-        import win32gui, win32ui, win32con, win32api
-        from PIL import Image
-        import base64
-        from io import BytesIO
-        
         large, small = win32gui.ExtractIconEx(path, 0)
-        if not large and not small: return ""
-        hicon = large[0] if large else small[0]
-        
-        ico_x = win32api.GetSystemMetrics(win32con.SM_CXICON)
-        ico_y = win32api.GetSystemMetrics(win32con.SM_CYICON)
-        
-        hdc = win32ui.CreateDCFromHandle(win32gui.GetDC(0))
-        mdc = hdc.CreateCompatibleDC()
-        hbmp = win32ui.CreateBitmap()
-        hbmp.CreateCompatibleBitmap(hdc, ico_x, ico_y)
-        mdc.SelectObject(hbmp)
-        
-        brush = win32ui.CreateBrush(win32con.BS_SOLID, win32api.RGB(30, 30, 30), 0)
-        mdc.FillRect((0, 0, ico_x, ico_y), brush)
-        win32gui.DrawIconEx(mdc.GetSafeHdc(), 0, 0, hicon, ico_x, ico_y, 0, None, win32con.DI_NORMAL)
-        
-        bmpinfo = hbmp.GetInfo()
-        bmpstr = hbmp.GetBitmapBits(True)
-        img = Image.frombuffer('RGB', (bmpinfo['bmWidth'], bmpinfo['bmHeight']), bmpstr, 'raw', 'BGRX', 0, 1)
-        
-        win32gui.DestroyIcon(hicon)
-        
-        buffered = BytesIO()
-        img.save(buffered, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buffered.getvalue()).decode()
-    except Exception as e:
-        return ""
+        if large or small:
+            hicon = large[0] if large else small[0]
+
+            ico_x = win32api.GetSystemMetrics(win32con.SM_CXICON)
+            ico_y = win32api.GetSystemMetrics(win32con.SM_CYICON)
+
+            screen_dc = win32gui.GetDC(0)
+            hdc = win32ui.CreateDCFromHandle(screen_dc)
+            mdc = hdc.CreateCompatibleDC()
+            hbmp = win32ui.CreateBitmap()
+            hbmp.CreateCompatibleBitmap(hdc, ico_x, ico_y)
+            old_obj = mdc.SelectObject(hbmp)
+
+            brush = win32gui.CreateSolidBrush(win32api.RGB(30, 30, 30))
+            try:
+                win32gui.FillRect(mdc.GetSafeHdc(), (0, 0, ico_x, ico_y), brush)
+            finally:
+                win32gui.DeleteObject(brush)
+            win32gui.DrawIconEx(mdc.GetSafeHdc(), 0, 0, hicon, ico_x, ico_y, 0, None, win32con.DI_NORMAL)
+
+            bmpinfo = hbmp.GetInfo()
+            bmpstr = hbmp.GetBitmapBits(True)
+            img = Image.frombuffer('RGB', (bmpinfo['bmWidth'], bmpinfo['bmHeight']), bmpstr, 'raw', 'BGRX', 0, 1)
+
+            buffered = BytesIO()
+            img.save(buffered, format="PNG")
+            result = "data:image/png;base64," + base64.b64encode(buffered.getvalue()).decode()
+    except Exception:
+        result = ""
+    finally:
+        for h in list(large) + list(small):
+            try:
+                win32gui.DestroyIcon(h)
+            except Exception:
+                pass
+        if mdc is not None:
+            try:
+                if old_obj is not None:
+                    mdc.SelectObject(old_obj)
+            except Exception:
+                pass
+        if hbmp is not None:
+            try:
+                win32gui.DeleteObject(hbmp.GetHandle())
+            except Exception:
+                pass
+        if mdc is not None:
+            try:
+                mdc.DeleteDC()
+            except Exception:
+                pass
+        if screen_dc:
+            try:
+                win32gui.ReleaseDC(0, screen_dc)
+            except Exception:
+                pass
+
+    with _icon_lock:
+        _icon_cache[path] = result
+    return result
 
 @app.route('/api/installed_apps')
 def api_installed_apps():
-    import psutil, win32com.client
+    import psutil, win32com.client, pythoncom
+    # Flask serves each request on a worker thread; COM must be initialised per thread.
+    pythoncom.CoInitialize()
     shell = win32com.client.Dispatch('WScript.Shell')
     paths = [
         os.environ.get('PROGRAMDATA', 'C:\\ProgramData') + r'\Microsoft\Windows\Start Menu\Programs',
@@ -576,7 +713,7 @@ def api_installed_apps():
             except: pass
         apps.sort(key=lambda x: x['name'])
     except Exception as e:
-        print("Error in apps:", e)
+        log.exception("Error in installed_apps")
     return jsonify(apps)
 
 @app.route('/api/audio_apps')
@@ -620,7 +757,8 @@ def check_bt_status_loop():
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 startupinfo=startupinfo,
                 creationflags=0x08000000,
-                text=True
+                text=True,
+                timeout=20
             ).strip().split('\n')
             
             output = [line.strip() for line in output if line.strip()]
@@ -648,6 +786,7 @@ def api_minimize():
 
 @app.route('/api/window/quit', methods=['POST'])
 def api_quit():
+    log.info("Quit requested from the UI")
     kill_lhm()
     os._exit(0)
     return jsonify({"status": "ok"})
@@ -793,13 +932,58 @@ def api_do_update():
         return jsonify({"success": False, "error": str(e)})
 
 # --- ESP32 MONITOR ---
+# USB-UART bridges used on ESP32 boards (CH340, CP210x, FTDI, Espressif native USB)
+ESP32_USB_VIDS = {0x1A86, 0x10C4, 0x0403, 0x303A}
+_last_logged_port = None
+
 def find_esp32_port():
-    ports = serial.tools.list_ports.comports()
+    """Returns the ESP32's USB COM port, or None.
+
+    The ESP32 talks to the PC over USB only (Bluetooth is BLE HID, which never
+    creates a COM port). The old version also matched "bluetooth"/"bth", which
+    picked up Windows' "Standard Serial over Bluetooth link" ports belonging to
+    phones/headsets. Opening or writing to those blocks for seconds or forever,
+    which froze the hardware loop and stopped the data going to the ESP32."""
+    global _last_logged_port
+    try:
+        ports = serial.tools.list_ports.comports()
+    except Exception as e:
+        log.warning("Could not list COM ports: %s", e)
+        return None
+
+    fallback = None
     for port in ports:
-        desc = port.description.lower()
-        if "ch340" in desc or "cp210" in desc or "serial" in desc or "bluetooth" in desc or "bth" in desc:
+        hwid = (port.hwid or "").upper()
+        desc = (port.description or "").lower()
+        if hwid.startswith("BTHENUM") or "bluetooth" in desc:
+            continue
+        if port.vid in ESP32_USB_VIDS or "ch340" in desc or "cp210" in desc:
+            if _last_logged_port != port.device:
+                log.info("ESP32 port found: %s (%s, %s)", port.device, port.description, port.hwid)
+                _last_logged_port = port.device
             return port.device
+        if fallback is None and port.vid is not None and "serial" in desc:
+            fallback = port
+
+    if fallback is not None:
+        if _last_logged_port != fallback.device:
+            log.info("Using generic USB serial port: %s (%s, %s)", fallback.device, fallback.description, fallback.hwid)
+            _last_logged_port = fallback.device
+        return fallback.device
     return None
+
+def close_serial(reason=""):
+    """Closes and forgets the current serial port (safe to call from any thread)."""
+    global serial_port
+    sp = serial_port
+    serial_port = None
+    if sp is not None:
+        if reason:
+            log.warning("Closing serial port %s: %s", getattr(sp, "port", "?"), reason)
+        try:
+            sp.close()
+        except Exception:
+            pass
 
 lhm_session = requests.Session()
 
@@ -833,6 +1017,7 @@ udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 def serial_read_loop():
     global serial_port
     while True:
+        sp = None
         try:
             sp = serial_port
             if sp and sp.is_open and sp.in_waiting > 0:
@@ -866,15 +1051,26 @@ def serial_read_loop():
                     ssid = parts[0] if len(parts) > 0 else ""
                     ip = parts[1] if len(parts) > 1 else ""
                     wifi_status_data = {"connected": ssid != "DISCONNECTED", "ssid": ssid, "ip": ip}
-        except:
-            pass
+        except (serial.SerialException, OSError) as e:
+            # USB unplugged / device reset: drop the port so hardware_loop reconnects,
+            # instead of spinning on the same exception every 20 ms forever.
+            if sp is not None and sp is serial_port:
+                close_serial(f"read error: {e}")
+            time.sleep(0.5)
+        except Exception:
+            log.exception("Unexpected error in serial_read_loop")
+            time.sleep(0.5)
         time.sleep(0.02)
 
 def udp_listen_loop():
     try:
         listen_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         listen_sock.bind(('0.0.0.0', 4211))
-        while True:
+    except Exception as e:
+        log.error("UDP listener could not bind port 4211 (is another BindDeck already running?): %s", e)
+        return
+    while True:
+        try:
             data, addr = listen_sock.recvfrom(1024)
             line = data.decode('utf-8', errors='ignore').strip()
             if line.startswith("BTN:"):
@@ -898,8 +1094,10 @@ def udp_listen_loop():
                 elif cmd == "TBCK": keyboard.send("ctrl+shift+tab")
                 elif cmd == "REDO": keyboard.send("ctrl+y")
                 elif cmd == "UNDO": keyboard.send("ctrl+z")
-    except Exception as e:
-        print("UDP Listen Error:", e)
+        except Exception:
+            # Never let one bad packet (or a Windows WSAECONNRESET) kill the listener.
+            log.exception("UDP listen error")
+            time.sleep(0.5)
 
 # GPUtil shells out to nvidia-smi.exe on every call (it spawns a fresh process,
 # there is no persistent handle). Polling it once a second means launching a new
@@ -953,19 +1151,50 @@ def get_broadcast_ips():
     _broadcast_ips_cache_time = now
     return ips
 
+def safe_int(value):
+    """int() that never raises: GPUtil returns float('nan') when nvidia-smi
+    answers "[N/A]" / "[Unknown Error]", and int(nan) raises ValueError,
+    which used to kill hardware_loop and stop all data going to the ESP32."""
+    try:
+        f = float(value)
+        if f != f or f in (float('inf'), float('-inf')):  # NaN / inf
+            return 0
+        return int(f)
+    except Exception:
+        return 0
+
 def hardware_loop():
-    global serial_port
     while True:
+        try:
+            _hardware_tick()
+        except Exception:
+            # Whatever happens, this thread must keep running; otherwise the
+            # ESP32 silently stops receiving data until the app is restarted.
+            log.exception("Error in hardware_loop (continuing)")
+        time.sleep(1)
+
+_last_open_error = None
+
+def _hardware_tick():
+    global serial_port, _last_open_error
+    if True:
         conn_type = config.get("app", {}).get("connection_type", "usb")
 
         if conn_type != "wifi":
-            if not serial_port or not serial_port.is_open:
+            sp = serial_port
+            if not sp or not sp.is_open:
                 port = find_esp32_port()
                 if port:
                     try:
-                        serial_port = serial.Serial(port, 115200, timeout=1)
-                    except:
+                        # write_timeout: without it a write to a stalled port blocks forever
+                        serial_port = serial.Serial(port, 115200, timeout=1, write_timeout=1)
+                        log.info("Serial port %s opened", port)
+                        _last_open_error = None
+                    except Exception as e:
                         serial_port = None
+                        if str(e) != _last_open_error:
+                            log.warning("Could not open %s: %s", port, e)
+                            _last_open_error = str(e)
 
         cpu_usage = psutil.cpu_percent(interval=None)
         cpu_temp = get_lhm_cpu_temp()
@@ -976,7 +1205,7 @@ def hardware_loop():
             cpu_temp = 88
             gpu_temp = 88
 
-        data_str = f"C:{int(cpu_temp)},U:{int(cpu_usage)},G:{int(gpu_temp)},V:{int(gpu_usage)}\n"
+        data_str = f"C:{safe_int(cpu_temp)},U:{safe_int(cpu_usage)},G:{safe_int(gpu_temp)},V:{safe_int(gpu_usage)}\n"
 
         # Zero-Config Wi-Fi Broadcast to all interfaces
         try:
@@ -994,17 +1223,13 @@ def hardware_loop():
             pass
 
         if conn_type == "usb":
-            if serial_port and serial_port.is_open:
+            sp = serial_port
+            if sp and sp.is_open:
                 try:
-                    serial_port.write(data_str.encode('utf-8'))
-                except:
-                    try:
-                        serial_port.close()
-                    except:
-                        pass
-                    serial_port = None
-        
-        time.sleep(1)
+                    sp.write(data_str.encode('utf-8'))
+                except Exception as e:
+                    if sp is serial_port:
+                        close_serial(f"write error: {e}")
 
 
 def start_lhm():
@@ -1063,6 +1288,7 @@ def main():
     def quit_app(icon, item):
         nonlocal force_quit
         force_quit = True
+        log.info("Quit requested from the tray icon")
         icon.stop()
         window.destroy()
         kill_lhm()
@@ -1089,6 +1315,7 @@ def main():
         
         mode = config.get("app", {}).get("closeMode", "ask")
         if mode == "quit":
+            log.info("Window closed (closeMode=quit)")
             force_quit = True
             kill_lhm()
             os._exit(0)
@@ -1105,7 +1332,9 @@ def main():
             return False
 
     window.events.closing += on_closing
+    log.info("Starting UI")
     webview.start()
+    log.warning("webview.start() returned - the UI loop ended")
 
 
 @app.route('/api/flash', methods=['POST'])
