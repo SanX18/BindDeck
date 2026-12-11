@@ -857,21 +857,51 @@ def api_do_app_update():
     # Popen (even with DETACHED_PROCESS/CREATE_BREAKAWAY_FROM_JOB) still gets
     # killed alongside it. Task Scheduler runs the script under a completely
     # separate process tree owned by the OS, which survives that cleanup.
+    # Notes on the swap script:
+    # - os.getpid() is the Python child; the PyInstaller onefile bootloader is
+    #   its parent and keeps BindDeck.exe locked until it has finished deleting
+    #   its _MEI temp folder, which can take several seconds. A single "move"
+    #   right after the child exits failed with "access denied" and the script
+    #   relaunched the OLD exe, so the update silently did nothing. The script
+    #   now waits for both processes and retries the move for up to 60 s.
+    # - "timeout" aborts immediately when the script has no console input (as
+    #   under Task Scheduler), so "ping" is used as the sleep instead.
+    # - Every step is logged to binddeck_update.log next to the exe.
     pid = os.getpid()
+    ppid = os.getppid()
     task_name = f"BindDeckUpdate_{pid}"
     bat_path = os.path.join(tempfile.gettempdir(), "binddeck_updater.bat")
+    update_log = os.path.join(os.path.dirname(old_exe), "binddeck_update.log")
     bat_content = (
         "@echo off\r\n"
         "setlocal\r\n"
-        f"set PID={pid}\r\n"
+        f"set LOG=\"{update_log}\"\r\n"
+        f"echo %date% %time% Updater started (pid {pid}, parent {ppid}) >> %LOG%\r\n"
         ":waitloop\r\n"
-        "tasklist /FI \"PID eq %PID%\" | find \"%PID%\" >nul\r\n"
+        f"tasklist /FI \"PID eq {pid}\" | find \"{pid}\" >nul\r\n"
         "if not errorlevel 1 (\r\n"
-        "    timeout /t 1 /nobreak >nul\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
         "    goto waitloop\r\n"
         ")\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        f"move /Y \"{new_exe}\" \"{old_exe}\"\r\n"
+        f"tasklist /FI \"PID eq {ppid}\" /FI \"IMAGENAME eq {os.path.basename(old_exe)}\" | find \"{ppid}\" >nul\r\n"
+        "if not errorlevel 1 (\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        "    goto waitloop\r\n"
+        ")\r\n"
+        "set TRIES=0\r\n"
+        ":moveloop\r\n"
+        f"move /Y \"{new_exe}\" \"{old_exe}\" >> %LOG% 2>&1\r\n"
+        "if not errorlevel 1 goto moved\r\n"
+        "set /a TRIES+=1\r\n"
+        "if %TRIES% GEQ 60 (\r\n"
+        "    echo %date% %time% Could not replace the exe, keeping the old version >> %LOG%\r\n"
+        "    goto launch\r\n"
+        ")\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "goto moveloop\r\n"
+        ":moved\r\n"
+        "echo %date% %time% Exe replaced >> %LOG%\r\n"
+        ":launch\r\n"
         f"start \"\" \"{old_exe}\"\r\n"
         f"schtasks /Delete /TN \"{task_name}\" /F\r\n"
         "del \"%~f0\"\r\n"
