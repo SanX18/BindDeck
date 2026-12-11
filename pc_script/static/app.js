@@ -703,8 +703,18 @@ document.getElementById('btn-check-updates').addEventListener('click', async () 
         const data = await res.json();
         
         if (data.available) {
-            document.getElementById('update-banner').style.display = 'block';
-            document.getElementById('update-version').innerText = data.version;
+            // Show the banner that matches what the release actually contains:
+            // the green one updates the app, the blue one flashes the ESP32.
+            // (Before, this always showed the firmware banner, so an app-only
+            // release ended in "No update available" when clicking it.)
+            if (data.app_available) {
+                document.getElementById('app-update-banner').style.display = 'block';
+                document.getElementById('app-update-version').innerText = data.version;
+            }
+            if (data.firmware_available) {
+                document.getElementById('update-banner').style.display = 'block';
+                document.getElementById('update-version').innerText = data.version;
+            }
             alert("New version available!");
         } else {
             alert("You are on the latest version.");
